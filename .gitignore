@@ -225,3 +225,6 @@ Assets/
 
 # VS Code settings
 .vscode/settings.json
+
+# Models
+models/
