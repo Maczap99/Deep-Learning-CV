@@ -19,6 +19,11 @@ CHECKPOINT_REVISION = "2ec9fb3d7bb664aac471ac44582c94d18de33780"
 TEACHER_ORDNER = repo_ordner / "models/lora/rang_16/lernrate_0.0001/epoche_8"
 STUDENT_MODELL = "vit_tiny_patch16_224.augreg_in21k_ft_in1k"
 STUDENT_REVISION = "7d3afdd0cf93ad84d986eb2d6bcc5812ebd0b106"
+STUDENTEN = {
+    "tiny": (STUDENT_MODELL, STUDENT_REVISION),
+    "small": ("vit_small_patch16_224.augreg_in21k_ft_in1k", "7e2c55630205e1266030f18370f4c6ed1a514b52"),
+}
+HAUPT_SEEDS = (32427, 32051, 32339)
 SEED = 1
 EPOCHEN = 12
 LERNRATEN = (0.0001, 0.00003, 0.0003)
@@ -119,9 +124,10 @@ def erstelle_trainingsloader(dataset, seed):
     )
 
 
-def lade_studenten(seed, geraet):
+def lade_studenten(seed, geraet, groesse="tiny"):
+    modell, revision = STUDENTEN[groesse]
     student_a = timm.create_model(
-        f"hf-hub:timm/{STUDENT_MODELL}@{STUDENT_REVISION}",
+        f"hf-hub:timm/{modell}@{revision}",
         pretrained=True,
     )
     torch.manual_seed(seed)
@@ -129,7 +135,7 @@ def lade_studenten(seed, geraet):
 
     # B startet mit denselben Gewichten wie A, einschließlich Kopf.
     student_b = timm.create_model(
-        STUDENT_MODELL,
+        modell,
         pretrained=False,
         num_classes=len(KLASSEN_ZU_LABELS),
     )
@@ -225,10 +231,15 @@ def validiere_student(student, dataloader, geraet):
 
 def trainiere_varianten(
     lernrate, seed, teacher, trainings_dataset, validierungs_dataloader, geraet, geraetename, lauf_id,
-    *, kd_profil=None,
+    *, kd_profil=None, hauptlauf=None,
 ):
     # Trainiert das Referenzpaar oder ausschließlich B mit dem gewählten KD-Profil.
-    student_a, student_b = lade_studenten(seed, geraet)
+    groesse = hauptlauf or "tiny"
+    modell, revision = STUDENTEN[groesse]
+    ausgabeordner = repo_ordner / "models" / "station2"
+    if hauptlauf:
+        ausgabeordner = ausgabeordner / groesse
+    student_a, student_b = lade_studenten(seed, geraet, groesse)
     vorverarbeitung_config = vereinheitliche_vorverarbeitung(resolve_model_data_config(student_a))
     if vorverarbeitung_config != vereinheitliche_vorverarbeitung(resolve_model_data_config(teacher)):
         raise RuntimeError("Bildvorverarbeitung von Student und Teacher weicht ab.")
@@ -247,10 +258,11 @@ def trainiere_varianten(
         loader = erstelle_trainingsloader(trainings_dataset, seed)
         optimierer = torch.optim.AdamW(student.parameters(), lr=lernrate, weight_decay=WEIGHT_DECAY)
         laufordner = (
-            repo_ordner / "models" / "station2" / variante
+            ausgabeordner / variante
             / f"seed_{seed}" / f"lernrate_{lernrate_text}" / lauf_id
         )
         laufordner.mkdir(parents=True, exist_ok=False)
+        print(f"ViT-{groesse} | Seed {seed} | Variante {variante} | {laufordner}")
         torch.manual_seed(seed)
         bester_verlust = float("inf")
         beste_epoche = 0
@@ -276,8 +288,8 @@ def trainiere_varianten(
                 "weight_decay": WEIGHT_DECAY,
                 "temperatur": temperatur if lehrer is not None else None,
                 "alpha_labels": alpha_labels if lehrer is not None else None,
-                "student_modell": STUDENT_MODELL,
-                "student_revision": STUDENT_REVISION,
+                "student_modell": modell,
+                "student_revision": revision,
                 "teacher_ordner": (
                     TEACHER_ORDNER.relative_to(repo_ordner).as_posix()
                     if lehrer is not None else None
@@ -317,8 +329,13 @@ def trainiere_varianten(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Trainiert den ViT-Tiny mit den Versuchen für Station 2.")
-    parser.add_argument(
+    parser = argparse.ArgumentParser(description="Trainiert die ViT-Students für Station 2.")
+    modus = parser.add_mutually_exclusive_group()
+    modus.add_argument("--small", dest="hauptlauf", action="store_const", const="small",
+                       help="Drei ViT-Small-Paare mit und ohne KD trainieren.")
+    modus.add_argument("--tiny", dest="hauptlauf", action="store_const", const="tiny",
+                       help="Drei ViT-Tiny-Hauptpaare mit und ohne KD trainieren.")
+    modus.add_argument(
         "--kd-reihe", action="store_true",
         help="Nur die vier neuen KD-Läufe mit Seed 1 und Lernrate 0.00003 starten.",
     )
@@ -407,7 +424,13 @@ if __name__ == "__main__":
     )
 
     lauf_id = datetime.now().strftime("lauf_%Y%m%d_%H%M%S_%f")
-    if argumente.kd_reihe:
+    if argumente.hauptlauf:
+        for seed in HAUPT_SEEDS:
+            trainiere_varianten(
+                KD_LERNRATE, seed, teacher, trainings_dataset, validierungs_dataloader,
+                geraet, geraetename, lauf_id, hauptlauf=argumente.hauptlauf,
+            )
+    elif argumente.kd_reihe:
         for kd_profil in KD_REIHE:
             trainiere_varianten(
                 KD_LERNRATE, SEED, teacher, trainings_dataset, validierungs_dataloader,
