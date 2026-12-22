@@ -11,10 +11,12 @@ from torch.utils.data import DataLoader, Dataset
 
 repo_ordner = Path(__file__).resolve().parent.parent
 
+# Vortrainierter ViT, feste Version
 CHECKPOINT_ID = "timm/vit_base_patch16_224.augreg_in21k_ft_in1k"
 CHECKPOINT_REVISION = "2ec9fb3d7bb664aac471ac44582c94d18de33780"
 batchgroesse = 8
 
+# Feste Nummer pro Obstklasse
 KLASSEN_ZU_LABELS = {
     "Orange": 0,
     "Mandarine": 1,
@@ -29,6 +31,7 @@ LABELS_ZU_KLASSEN = {
     label: klasse for klasse, label in KLASSEN_ZU_LABELS.items()
 }
 
+# Beste Epoche pro Modell
 MODELLPFADE = {
     "linear_probing": (
         repo_ordner
@@ -54,10 +57,12 @@ MODELLPFADE = {
     ),
 }
 
+# Anzahl der Erwarteten Bilder
 ERWARTETE_VALIDIERUNGSBILDER = 6309
 ERWARTETE_TESTBILDER = 13982
 
 
+# Lädt Bild, Label und Pfad
 class BildDataset(Dataset):
     def __init__(self, bildpfade, labels, vorverarbeitung):
         if len(bildpfade) != len(labels):
@@ -79,6 +84,7 @@ class BildDataset(Dataset):
 
 
 if __name__ == "__main__":
+    # Validierungsbilder aus der Liste holen
     validierung_zeilen = (
         repo_ordner / "configs" / "validierung.txt"
     ).read_text(encoding="utf-8").splitlines()
@@ -103,6 +109,7 @@ if __name__ == "__main__":
             f"{fehlende_validierungsklassen}"
         )
 
+    # Klassen abwechselnd einreihen
     validierung_bildpfade = []
     validierung_labels = []
     for bild_index in range(
@@ -122,6 +129,7 @@ if __name__ == "__main__":
             f"{len(validierung_bildpfade)}."
         )
 
+    # Testbilder direkt aus den Ordnern holen
     testordner = (
         repo_ordner / "Assets" / "Fruits-360-Station-1" / "Test"
     )
@@ -150,6 +158,7 @@ if __name__ == "__main__":
             f"gefunden wurden {len(test_bildpfade)}."
         )
 
+    # Passende Grafikkarte suchen
     if torch.cuda.is_available():
         geraete_index = next(
             (
@@ -171,6 +180,7 @@ if __name__ == "__main__":
         geraetename = "CPU"
     print(f"Modellgerät: {geraetename}")
 
+    # Jedes Modell laden und auswerten
     for modellname in MODELLPFADE:
         speicherpfad = MODELLPFADE[modellname]
         trainingsstand = speicherpfad / "trainingsstand.pt"
@@ -184,6 +194,7 @@ if __name__ == "__main__":
             weights_only=True,
         )
 
+        # Abbrechen, wenn der Checkpoint nicht passt
         if modellname != "cnn":
             if gespeichert.get("checkpoint_id") != CHECKPOINT_ID:
                 raise RuntimeError("Checkpoint-ID stimmt nicht ueberein.")
@@ -195,6 +206,7 @@ if __name__ == "__main__":
                 "Auswertungscode ueberein."
             )
 
+        # Modell wieder zusammenbauen
         if modellname == "cnn":
             modell = timm.create_model(
                 "resnet18.tv_in1k",
@@ -228,6 +240,7 @@ if __name__ == "__main__":
                 )
 
         vorverarbeitung_config = resolve_model_data_config(modell)
+        # Gleiche Vorverarbeitung wie im Training sicherstellen
         if vorverarbeitung_config != gespeichert["vorverarbeitung"]:
             raise RuntimeError(
                 f"Vorverarbeitung fuer {modellname} stimmt nicht ueberein."
@@ -253,11 +266,13 @@ if __name__ == "__main__":
             anzahl_klassen = len(KLASSEN_ZU_LABELS)
             bildzahl_pro_klasse = [0] * anzahl_klassen
             richtige_vorhersagen_pro_klasse = [0] * anzahl_klassen
+            # Zeile ist die echte Klasse, Spalte die Vorhersage
             verwechslungsmatrix = [
                 [0] * anzahl_klassen for _ in range(anzahl_klassen)
             ]
             fehlerliste = []
 
+            # Nur vorhersagen, nichts lernen
             with torch.no_grad():
                 for batch, batch_labels, batch_pfade in dataloader:
                     batch = batch.to(geraet)
@@ -308,6 +323,7 @@ if __name__ == "__main__":
             )
             ergebnisordner.mkdir(parents=True, exist_ok=True)
 
+            # Falsch erkannte Bilder speichern
             fehlerdatei = ergebnisordner / "fehlerbilder.csv"
             with fehlerdatei.open(
                 "w",
@@ -327,6 +343,7 @@ if __name__ == "__main__":
                         ]
                     )
 
+            # Matrix speichern
             matrixdatei = ergebnisordner / "verwechslungsmatrix.csv"
             with matrixdatei.open(
                 "w",

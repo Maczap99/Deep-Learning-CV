@@ -9,13 +9,17 @@ from torch.utils.data import DataLoader, Dataset
 
 repo_ordner = Path(__file__).resolve().parent.parent
 
+# Vortrainierter ViT, feste Version
 CHECKPOINT_ID = "timm/vit_base_patch16_224.augreg_in21k_ft_in1k"
 CHECKPOINT_REVISION = "2ec9fb3d7bb664aac471ac44582c94d18de33780"
+
+# Einstellungen für den Lauf
 SEED = 32427
 EPOCHEN = 10
 LERNRATEN = (0.01,)
 batchgroesse = 8
 
+# Feste Nummer pro Obstklasse
 KLASSEN_ZU_LABELS = {
     "Orange": 0,
     "Mandarine": 1,
@@ -28,6 +32,7 @@ KLASSEN_ZU_LABELS = {
 }
 
 
+# Lädt ein Bild erst, wenn es gebraucht wird
 class BildDataset(Dataset):
     def __init__(self, bildpfade, labels, vorverarbeitung):
         if len(bildpfade) != len(labels):
@@ -48,6 +53,7 @@ class BildDataset(Dataset):
         return bild_tensor, self.labels[index]
 
 
+# Trainingsbilder aus der Liste holen und nach Klasse sortieren
 training_zeilen = (
     repo_ordner / "configs" / "training.txt"
 ).read_text(encoding="utf-8").splitlines()
@@ -69,6 +75,7 @@ if fehlende_klassen:
         f"Keine Trainingsbilder fuer folgende Klassen gefunden: {fehlende_klassen}"
     )
 
+# Klassen abwechselnd einreihen
 bildpfade = []
 labels = []
 for bild_index in range(max(map(len, bildpfade_pro_klasse.values()))):
@@ -77,6 +84,7 @@ for bild_index in range(max(map(len, bildpfade_pro_klasse.values()))):
             bildpfade.append(bildpfade_pro_klasse[klasse][bild_index])
             labels.append(label)
 
+# Das Gleiche für die Validierung
 validierung_zeilen = (
     repo_ordner / "configs" / "validierung.txt"
 ).read_text(encoding="utf-8").splitlines()
@@ -109,6 +117,7 @@ for bild_index in range(max(map(len, validierungspfade_pro_klasse.values()))):
             )
             validierung_labels.append(label)
 
+# Fester Seed, damit der Kopf immer gleich startet
 torch.manual_seed(SEED)
 if torch.cuda.is_available():
     torch.cuda.manual_seed_all(SEED)
@@ -119,9 +128,13 @@ modell = timm.create_model(
         "hf_hub_id": f"{CHECKPOINT_ID}@{CHECKPOINT_REVISION}",
     },
 )
+
+# ViT einfrieren, nur der neue Kopf lernt
 for parameter in modell.parameters():
     parameter.requires_grad = False
 modell.reset_classifier(num_classes=len(KLASSEN_ZU_LABELS))
+
+# Passende Grafikkarte suchen
 if torch.cuda.is_available():
     geraete_index = next(
         (
@@ -151,6 +164,8 @@ trainierbare_parameter = [
     for name, parameter in modell.named_parameters()
     if parameter.requires_grad
 ]
+
+# Sichergehen, dass wirklich nur der Kopf lernt
 if [name for name, _ in trainierbare_parameter] != ["head.weight", "head.bias"]:
     raise RuntimeError("Unerwartete trainierbare Parameter.")
 anzahl_trainierbarer_parameter = sum(
@@ -181,6 +196,8 @@ validierungs_dataloader = DataLoader(
     shuffle=False,
 )
 verlustfunktion = torch.nn.CrossEntropyLoss()
+
+# Startzustand merken, damit jede Lernrate gleich anfängt
 modell_initialzustand = {
     name: parameter.detach().cpu().clone()
     for name, parameter in head.state_dict().items()
@@ -192,6 +209,8 @@ if __name__ == "__main__":
         lernrate: ausgabeordner / f"lernrate_{lernrate:g}"
         for lernrate in LERNRATEN
     }
+
+    # Abbrechen, wenn es schon Ergebnisse gibt
     vorhandene_laufordner = [
         laufordner
         for laufordner in laufordner_pro_lernrate.values()
@@ -208,6 +227,8 @@ if __name__ == "__main__":
         torch.manual_seed(SEED)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(SEED)
+
+        # Kopf zurücksetzen
         head.load_state_dict(modell_initialzustand)
         optimierer = torch.optim.SGD(
             (parameter for _, parameter in trainierbare_parameter),
@@ -218,6 +239,8 @@ if __name__ == "__main__":
 
         for epoche in range(1, EPOCHEN + 1):
             epoche_start = time.perf_counter()
+
+            # ViT bleibt fest, nur der Kopf trainiert
             modell.eval()
             head.train()
             trainingsverlust_summe = 0.0
@@ -234,12 +257,15 @@ if __name__ == "__main__":
                 verlust.backward()
                 optimierer.step()
                 anzahl = trainings_labels.size(0)
+
+                # Mal Bildanzahl, weil der letzte Batch kleiner ist
                 trainingsverlust_summe += verlust.item() * anzahl
                 training_richtig += (
                     logits.argmax(dim=1) == trainings_labels
                 ).sum().item()
                 training_anzahl += anzahl
 
+            # Validierung, hier wird nichts gelernt
             modell.eval()
             validierungsverlust_summe = 0.0
             validierung_richtig = 0
@@ -263,6 +289,8 @@ if __name__ == "__main__":
             trainingstrefferquote = training_richtig / training_anzahl
             validierungs_verlust = validierungsverlust_summe / validierung_anzahl
             validierungstrefferquote = validierung_richtig / validierung_anzahl
+            
+            # Jede Epoche einzeln speichern
             epoche_ausgabeordner = laufordner / f"epoche_{epoche}"
             epoche_ausgabeordner.mkdir(exist_ok=False)
             torch.save(

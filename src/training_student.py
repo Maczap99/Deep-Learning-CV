@@ -14,28 +14,39 @@ from timm.data import create_transform, resolve_model_data_config
 from torch.utils.data import DataLoader, Dataset
 
 repo_ordner = Path(__file__).resolve().parent.parent
+
+# Vortrainierter ViT, feste Version
 CHECKPOINT_ID = "timm/vit_base_patch16_224.augreg_in21k_ft_in1k"
 CHECKPOINT_REVISION = "2ec9fb3d7bb664aac471ac44582c94d18de33780"
+
+# Bestes LoRA-Modell aus Station 1
 TEACHER_ORDNER = repo_ordner / "models/lora/rang_16/lernrate_0.0001/epoche_8"
+
+# Student Modelle
 STUDENT_MODELL = "vit_tiny_patch16_224.augreg_in21k_ft_in1k"
 STUDENT_REVISION = "7d3afdd0cf93ad84d986eb2d6bcc5812ebd0b106"
 STUDENTEN = {
     "tiny": (STUDENT_MODELL, STUDENT_REVISION),
     "small": ("vit_small_patch16_224.augreg_in21k_ft_in1k", "7e2c55630205e1266030f18370f4c6ed1a514b52"),
 }
+
+# Seeds für die Hauptläufe, Seed 1 nur für Vorversuche
 HAUPT_SEEDS = (32427, 32051, 32339)
 SEED = 1
 EPOCHEN = 12
 LERNRATEN = (0.0001, 0.00003, 0.0003)
 WEIGHT_DECAY = 0.01
+
+# Standardwerte für Knowledge Distillation
 TEMPERATUR = 4.0
 ALPHA_LABELS = 0.5
 KD_LERNRATE = 0.00003
+
 # Jeweils (Temperatur, alpha)
 KD_REIHE = ((2, 0.5), (8, 0.5), (4, 0.25), (4, 0.75))
 batchgroesse = 8
 
-# Reihenfolge der Klassen im Teacher.
+# Feste Nummer pro Obstklasse
 KLASSEN_ZU_LABELS = {
     "Orange": 0,
     "Mandarine": 1,
@@ -48,6 +59,7 @@ KLASSEN_ZU_LABELS = {
 }
 
 
+# Lädt ein Bild erst, wenn es gebraucht wird
 class BildDataset(Dataset):
     def __init__(self, bildpfade, labels, vorverarbeitung):
         if len(bildpfade) != len(labels):
@@ -68,7 +80,7 @@ class BildDataset(Dataset):
 
 
 def vereinheitliche_vorverarbeitung(config):
-    # Der Hub liefert Listen, der Station 1 Checkpoint verwendet Tupel.
+    # Für den Vergleich Listen in Tupel umwandeln
     return {
         schluessel: tuple(wert) if isinstance(wert, list) else wert
         for schluessel, wert in config.items()
@@ -76,12 +88,14 @@ def vereinheitliche_vorverarbeitung(config):
 
 
 def lade_teacher(geraet):
-    # Lädt den Teacher mit seiner Bildvorverarbeitung.
+    # Teacher mit Vorverarbeitung laden
     gespeichert = torch.load(
         TEACHER_ORDNER / "trainingsstand.pt",
         map_location="cpu",
         weights_only=True,
     )
+
+    # Abbrechen, wenn es der falsche Teacher ist
     if gespeichert.get("checkpoint_id") != CHECKPOINT_ID:
         raise RuntimeError("Falscher Checkpoint.")
     if gespeichert.get("checkpoint_revision") != CHECKPOINT_REVISION:
@@ -98,7 +112,8 @@ def lade_teacher(geraet):
             "hf_hub_id": f"{CHECKPOINT_ID}@{CHECKPOINT_REVISION}",
         },
     )
-    # Der Adapter enthält den trainierten Achtklassenkopf.
+
+    # Kopf für 8 Klassen anlegen, dann LoRA laden
     teacher.reset_classifier(num_classes=len(KLASSEN_ZU_LABELS))
     teacher = PeftModel.from_pretrained(teacher, TEACHER_ORDNER, is_trainable=False)
     vorverarbeitung_config = vereinheitliche_vorverarbeitung(resolve_model_data_config(teacher))
@@ -106,6 +121,8 @@ def lade_teacher(geraet):
         raise RuntimeError("Falsche Vorverarbeitung für den Teacher.")
     vorverarbeitung = create_transform(**vorverarbeitung_config, is_training=False)
     teacher = teacher.to(geraet)
+
+    # Teacher lernt nicht mehr mit
     for parameter in teacher.parameters():
         parameter.requires_grad = False
     teacher.eval()
@@ -113,7 +130,8 @@ def lade_teacher(geraet):
 
 
 def erstelle_trainingsloader(dataset, seed):
-    # Gleicher Seed für dieselbe Bildfolge in A und B.
+
+    # Gleicher Seed, damit A und B die gleiche Bildreihenfolge haben
     zufallsgenerator = torch.Generator()
     zufallsgenerator.manual_seed(seed)
     return DataLoader(
@@ -130,10 +148,12 @@ def lade_studenten(seed, geraet, groesse="tiny"):
         f"hf-hub:timm/{modell}@{revision}",
         pretrained=True,
     )
+
+    # Fester Seed, damit der Kopf immer gleich startet
     torch.manual_seed(seed)
     student_a.reset_classifier(num_classes=len(KLASSEN_ZU_LABELS))
 
-    # B startet mit denselben Gewichten wie A, einschließlich Kopf.
+    # B startet mit den gleichen Gewichten wie A
     student_b = timm.create_model(
         modell,
         pretrained=False,
@@ -149,14 +169,15 @@ verlustfunktion_a = torch.nn.CrossEntropyLoss()
 def berechne_verlust_b(
     student_logits, teacher, bilder, labels, temperatur=TEMPERATUR, alpha_labels=ALPHA_LABELS
 ):
-    # Gibt Gesamtverlust, Labelverlust und mit T² skalierte KL zurück.
+    # Gibt Gesamtverlust, Labelverlust und KD-Verlust zurück
     labelverlust = verlustfunktion_a(student_logits, labels)
     with torch.no_grad():
         teacher_logits = teacher(bilder)
         teacher_verteilung = F.softmax(teacher_logits / temperatur, dim=1)
 
     student_log_verteilung = F.log_softmax(student_logits / temperatur, dim=1)
-    # T^2 gleicht die kleineren Gradienten bei höherer Temperatur aus.
+    
+    # T^2 gleicht die kleineren Gradienten bei hoher Temperatur aus
     kd_verlust = temperatur ** 2 * F.kl_div(
         student_log_verteilung, teacher_verteilung, reduction="batchmean"
     )
@@ -177,6 +198,8 @@ def trainiere_epoche(
         optimierer.zero_grad(set_to_none=True)
         logits = student(bilder)
         anzahl = labels.size(0)
+
+        # A lernt nur mit Labels, B auch vom Teacher
         if teacher is None:
             labelverlust = verlustfunktion_a(logits, labels)
             verlust = labelverlust
@@ -190,6 +213,7 @@ def trainiere_epoche(
         verlust.backward()
         optimierer.step()
 
+        # Mal Bildanzahl, weil der letzte Batch kleiner ist
         trainingsverlust_summe += verlust.item() * anzahl
         labelverlust_summe += labelverlust.item() * anzahl
         training_richtig += (logits.argmax(dim=1) == labels).sum().item()
@@ -206,7 +230,7 @@ def trainiere_epoche(
 
 
 def validiere_student(student, dataloader, geraet):
-    # Bewertet A und B anhand der echten Labels.
+    # A und B mit den echten Labels bewerten
     student.eval()
     validierungsverlust_summe = 0.0
     validierung_richtig = validierung_anzahl = 0
@@ -233,7 +257,7 @@ def trainiere_varianten(
     lernrate, seed, teacher, trainings_dataset, validierungs_dataloader, geraet, geraetename, lauf_id,
     *, kd_profil=None, hauptlauf=None,
 ):
-    # Trainiert das Referenzpaar oder ausschließlich B mit dem gewählten KD-Profil.
+    # Trainiert A und B, bei der KD-Reihe nur B
     groesse = hauptlauf or "tiny"
     modell, revision = STUDENTEN[groesse]
     ausgabeordner = repo_ordner / "models" / "station2"
@@ -255,6 +279,8 @@ def trainiere_varianten(
 
     lernrate_text = format(Decimal(str(lernrate)), "f")
     for variante, student, lehrer in varianten:
+
+        # Loader und Optimierer für jede Variante neu anlegen
         loader = erstelle_trainingsloader(trainings_dataset, seed)
         optimierer = torch.optim.AdamW(student.parameters(), lr=lernrate, weight_decay=WEIGHT_DECAY)
         laufordner = (
@@ -272,11 +298,13 @@ def trainiere_varianten(
             werte = trainiere_epoche(student, lehrer, loader, optimierer, geraet, temperatur, alpha_labels)
             werte.update(validiere_student(student, validierungs_dataloader, geraet))
             laufzeit = time.perf_counter() - epoche_start
-            # Bei Gleichstand zählt die frühere Epoche.
+
+            # Beste Epoche merken, bei Gliechstand die frühere
             if werte["validierungsverlust"] < bester_verlust:
                 bester_verlust = werte["validierungsverlust"]
                 beste_epoche = epoche
 
+            # Gewichte, Einstellungen und Ergebnisse sammeln
             stand = {
                 "lauf_id": lauf_id,
                 "variante": variante,
@@ -318,7 +346,7 @@ def trainiere_varianten(
                 ergebnis += f"Temperatur: {temperatur:g}\nAlpha (Labels): {alpha_labels:g}\n"
                 ergebnis += f"KD-Term (mit T²): {werte['kd_verlust']:.8f}\n"
 
-            # Nur vollständige Epochen im Laufordner ablegen.
+            # Nur fertige Epochen speichern
             with TemporaryDirectory(dir=laufordner) as temp_ordner:
                 ausgabe = Path(temp_ordner) / f"epoche_{epoche}"
                 ausgabe.mkdir()
@@ -329,6 +357,7 @@ def trainiere_varianten(
 
 
 if __name__ == "__main__":
+    # Auswählen was trainiert wird, sonst Lernratensuche
     parser = argparse.ArgumentParser(description="Trainiert die ViT-Students für Station 2.")
     modus = parser.add_mutually_exclusive_group()
     modus.add_argument("--small", dest="hauptlauf", action="store_const", const="small",
@@ -340,6 +369,8 @@ if __name__ == "__main__":
         help="Nur die vier neuen KD-Läufe mit Seed 1 und Lernrate 0.00003 starten.",
     )
     argumente = parser.parse_args()
+
+    # Läuft nur mit AMD-Karte und ROCm
     if not torch.version.hip or not torch.cuda.is_available():
         raise RuntimeError("Keine GPU mit ROCm verfügbar.")
     geraete_index = next(
@@ -350,6 +381,8 @@ if __name__ == "__main__":
     geraet = torch.device(f"cuda:{geraete_index}")
     geraetename = torch.cuda.get_device_name(geraete_index).rstrip("\x00")
     print(f"Modellgerät: {geraetename} (ROCm)")
+
+    # Trainingsbilder aus der Liste holen und nach Klasse sortieren
     training_zeilen = (
         repo_ordner / "configs" / "training.txt"
     ).read_text(encoding="utf-8").splitlines()
@@ -371,6 +404,7 @@ if __name__ == "__main__":
             f"Trainingsbilder fehlen für {fehlende_klassen}"
         )
 
+    # Klassen abwechselnd einreihen
     bildpfade = []
     labels = []
     for bild_index in range(max(map(len, bildpfade_pro_klasse.values()))):
@@ -379,6 +413,7 @@ if __name__ == "__main__":
                 bildpfade.append(bildpfade_pro_klasse[klasse][bild_index])
                 labels.append(label)
 
+    # Das Gleiche für die Validierung
     validierung_zeilen = (
         repo_ordner / "configs" / "validierung.txt"
     ).read_text(encoding="utf-8").splitlines()
@@ -424,6 +459,8 @@ if __name__ == "__main__":
     )
 
     lauf_id = datetime.now().strftime("lauf_%Y%m%d_%H%M%S_%f")
+
+    # Gewählte Läufe starten
     if argumente.hauptlauf:
         for seed in HAUPT_SEEDS:
             trainiere_varianten(

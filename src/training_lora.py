@@ -11,20 +11,27 @@ from torch.utils.data import DataLoader, Dataset
 
 repo_ordner = Path(__file__).resolve().parent.parent
 
+# Vortrainierter ViT, feste Version
 CHECKPOINT_ID = "timm/vit_base_patch16_224.augreg_in21k_ft_in1k"
 CHECKPOINT_REVISION = "2ec9fb3d7bb664aac471ac44582c94d18de33780"
 
+# Einstellungen für den Lauf
 SEED = 32427
 EPOCHEN = 10
 LERNRATEN = (0.0001,)
+
+# Leer heißt: von vorne anfangen
 ALTER_STAND = ""
 batchgroesse = 8
 
 LORA_RANG = 16
 LORA_ALPHA = 2 * LORA_RANG
 LORA_DROPOUT = 0.05
+
+# LoRA nur in den Attention-Schichten
 LORA_ZIELMODULE = ["attn.qkv", "attn.proj"]
 
+# Feste Nummer pro Obstklasse
 KLASSEN_ZU_LABELS = {
     "Orange": 0,
     "Mandarine": 1,
@@ -37,6 +44,7 @@ KLASSEN_ZU_LABELS = {
 }
 
 
+# Lädt ein Bild erst, wenn es gebraucht wird
 class BildDataset(Dataset):
     def __init__(self, bildpfade, labels, vorverarbeitung):
         if len(bildpfade) != len(labels):
@@ -57,6 +65,7 @@ class BildDataset(Dataset):
         return bild_tensor, self.labels[index]
 
 
+# Trainingsbilder aus der Liste holen und nach Klasse sortieren
 training_zeilen = (
     repo_ordner / "configs" / "training.txt"
 ).read_text(encoding="utf-8").splitlines()
@@ -78,6 +87,7 @@ if fehlende_klassen:
         f"Keine Trainingsbilder fuer folgende Klassen gefunden: {fehlende_klassen}"
     )
 
+# Klassen abwechselnd einreihen
 bildpfade = []
 labels = []
 for bild_index in range(max(map(len, bildpfade_pro_klasse.values()))):
@@ -86,6 +96,7 @@ for bild_index in range(max(map(len, bildpfade_pro_klasse.values()))):
             bildpfade.append(bildpfade_pro_klasse[klasse][bild_index])
             labels.append(label)
 
+# Das Gleiche für die Validierung
 validierung_zeilen = (
     repo_ordner / "configs" / "validierung.txt"
 ).read_text(encoding="utf-8").splitlines()
@@ -118,6 +129,7 @@ for bild_index in range(max(map(len, validierungspfade_pro_klasse.values()))):
             )
             validierung_labels.append(label)
 
+# Vorverarbeitung vom Modell holen
 modell = timm.create_model(
     "vit_base_patch16_224.augreg_in21k_ft_in1k",
     pretrained=False,
@@ -143,6 +155,7 @@ validierungs_dataloader = DataLoader(
     shuffle=False,
 )
 
+# LoRA einstellen, der Kopf lernt auch mit
 lora_config = LoraConfig(
     r=LORA_RANG,
     lora_alpha=LORA_ALPHA,
@@ -152,6 +165,7 @@ lora_config = LoraConfig(
     modules_to_save=["head"]
 )
 
+# Passende Grafikkarte suchen
 if torch.cuda.is_available():
     geraete_index = next(
         (
@@ -184,6 +198,8 @@ if __name__ == "__main__":
         lernrate: ausgabeordner / f"lernrate_{lernrate:g}"
         for lernrate in LERNRATEN
     }
+
+    # Abbrechen, wenn es schon Ergebnisse gibt
     vorhandene_laufordner = [
         laufordner
         for laufordner in laufordner_pro_lernrate.values()
@@ -197,6 +213,8 @@ if __name__ == "__main__":
     ausgabeordner.mkdir(parents=True, exist_ok=True)
 
     for lernrate in LERNRATEN:
+
+        # Für jede Lernrate neu starten
         modell = timm.create_model(
             "vit_base_patch16_224.augreg_in21k_ft_in1k",
             pretrained=True,
@@ -205,11 +223,13 @@ if __name__ == "__main__":
             },
         )
 
+        # Fester Seed damit der Kopf immer gleich startet
         torch.manual_seed(SEED)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(SEED)
         modell.reset_classifier(num_classes=len(KLASSEN_ZU_LABELS))
 
+        # Ausrechnen wie viele Parameter lernen sollten
         anzahl_lora_parameter_pro_rang = sum(
             modul.in_features + modul.out_features
             for name, modul in modell.named_modules()
@@ -225,6 +245,7 @@ if __name__ == "__main__":
             + anzahl_kopfparameter
         )
 
+        # Alten Stand laden und prüfen, ob er passt
         if ALTER_STAND:
             alter_standpfad = repo_ordner / "models" / ALTER_STAND
             if not alter_standpfad.is_dir():
@@ -272,11 +293,13 @@ if __name__ == "__main__":
             )
             startepoche = gespeichert["epoche"] + 1
         else:
+            # LoRA einbauen, der Rest bleibt eingefroren
             modell = get_peft_model(modell, lora_config)
             startepoche = 1
 
         modell = modell.to(geraet)
 
+        # Prüfen, ob LoRA in allen Blöcken eingebaut ist
         lora_modulnamen = []
         for name, modul in modell.named_modules():
             if hasattr(modul, "lora_A"):
@@ -337,6 +360,7 @@ if __name__ == "__main__":
             lr=lernrate,
         )
 
+        # Optimierer und Zufallszustand vom alten Stand laden
         if ALTER_STAND:
             optimierer.load_state_dict(
                 gespeichert["optimizer_state_dict"]
@@ -354,6 +378,7 @@ if __name__ == "__main__":
 
         for epoche in range(startepoche, EPOCHEN + 1):
             epoche_start = time.perf_counter()
+            # Training
             modell.train()
             trainingsverlust_summe = 0.0
             training_richtig = 0
@@ -369,6 +394,7 @@ if __name__ == "__main__":
                 verlust.backward()
                 optimierer.step()
 
+                # Mal Bildanzahl, weil der letzte Batch kleiner ist
                 trainingsverlust_summe += (
                     verlust.item() * trainings_labels.size(0)
                 )
@@ -377,6 +403,7 @@ if __name__ == "__main__":
                 ).sum().item()
                 training_anzahl += trainings_labels.size(0)
 
+            # Validierung, hier wird nichts gelernt
             modell.eval()
             validierungsverlust_summe = 0.0
             validierung_richtig = 0
@@ -412,6 +439,7 @@ if __name__ == "__main__":
                 validierung_richtig / validierung_anzahl
             )
 
+            # Jede Epoche einzeln speichern
             epoche_ausgabeordner = laufordner / f"epoche_{epoche}"
             epoche_ausgabeordner.mkdir(exist_ok=False)
             modell.save_pretrained(epoche_ausgabeordner)

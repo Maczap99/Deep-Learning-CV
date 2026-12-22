@@ -10,10 +10,14 @@ from torch.utils.data import DataLoader, Dataset
 
 repo_ordner = Path(__file__).resolve().parent.parent
 
+# Vortrainierter ViT, feste Version
 CHECKPOINT_ID = "timm/vit_base_patch16_224.augreg_in21k_ft_in1k"
 CHECKPOINT_REVISION = "2ec9fb3d7bb664aac471ac44582c94d18de33780"
+
+# Von diesem Stand geht es weiter
 ALTER_STAND = "linear_probing_20261116_180948_729539.pt"
 
+# Feste Nummer pro Obstklasse
 KLASSEN_ZU_LABELS = {
     "Orange": 0,
     "Mandarine": 1,
@@ -26,6 +30,7 @@ KLASSEN_ZU_LABELS = {
 }
 
 
+# Lädt ein Bild erst, wenn es gebraucht wird
 class BildDataset(Dataset):
     def __init__(self, bildpfade, labels, vorverarbeitung):
         if len(bildpfade) != len(labels):
@@ -46,6 +51,7 @@ class BildDataset(Dataset):
         return bild_tensor, self.labels[index]
 
 
+# Trainingsbilder aus der Liste holen und nach Klasse sortieren
 training_zeilen = (
     repo_ordner / "configs" / "training.txt"
 ).read_text(encoding="utf-8").splitlines()
@@ -67,6 +73,7 @@ if fehlende_klassen:
         f"Keine Trainingsbilder fuer folgende Klassen gefunden: {fehlende_klassen}"
     )
 
+# Klassen abwechselnd einreihen
 bildpfade = []
 labels = []
 for bild_index in range(max(map(len, bildpfade_pro_klasse.values()))):
@@ -75,6 +82,7 @@ for bild_index in range(max(map(len, bildpfade_pro_klasse.values()))):
             bildpfade.append(bildpfade_pro_klasse[klasse][bild_index])
             labels.append(label)
 
+# Das Gleiche für die Validierung
 validierung_zeilen = (
     repo_ordner / "configs" / "validierung.txt"
 ).read_text(encoding="utf-8").splitlines()
@@ -117,6 +125,7 @@ gespeichert = torch.load(
     weights_only=True,
 )
 
+# Abbrechen, wenn Modell oder Klassen nicht zum Stand passen
 if gespeichert["checkpoint_id"] != CHECKPOINT_ID:
     raise RuntimeError("Checkpoint ID stimmt nicht überein.")
 
@@ -140,10 +149,12 @@ modell = timm.create_model(
     },
 )
 
+# ViT einfrieren, nur der neue Kopf lernt
 for parameter in modell.parameters():
     parameter.requires_grad = False
 
 modell.reset_classifier(num_classes=len(KLASSEN_ZU_LABELS))
+# Grafikkarte raussuchen
 geraete_index = next(
     index
     for index in range(torch_directml.device_count())
@@ -166,6 +177,7 @@ if (head.in_features, head.out_features, head.bias is not None) != (768, 8, True
         f"bias={head.bias is not None}"
     )
 
+# Alten Kopf wieder einsetzen
 head.load_state_dict(gespeichert["head_state_dict"])
 
 trainierbare_parameter = [
@@ -177,6 +189,7 @@ trainierbare_namen = [name for name, _ in trainierbare_parameter]
 anzahl_trainierbarer_parameter = sum(
     parameter.numel() for _, parameter in trainierbare_parameter
 )
+# Sichergehen, dass wirklich nur der Kopf lernt
 if trainierbare_namen != ["head.weight", "head.bias"]:
     raise RuntimeError(
         f"Unerwartete trainierbare Parameter: {trainierbare_namen}"
@@ -216,10 +229,12 @@ validierungs_dataloader = DataLoader(
     shuffle=False,
 )
 
+# Kopf merken, um ihn später zu vergleichen
 head_vorher = {
     name: parameter.detach().clone()
     for name, parameter in trainierbare_parameter
 }
+# Training
 trainingsverlust_summe = 0.0
 training_richtig = 0
 training_anzahl = 0
@@ -256,6 +271,7 @@ for batch, batch_labels in trainings_dataloader:
 
     optimierer.step()
     anzahl = batch_labels.size(0)
+    # Mal Bildanzahl, weil der letzte Batch kleiner ist
     trainingsverlust_summe += verlust.item() * anzahl
     training_richtig += (
         logits.argmax(dim=1) == batch_labels
@@ -263,6 +279,7 @@ for batch, batch_labels in trainings_dataloader:
     training_anzahl += anzahl
 
 ausgabeform_letzter_trainingsbatch = tuple(logits.shape)
+# Prüfen, ob der Kopf wirklich gelernt hat
 head_danach = {
     name: not torch.equal(head_vorher[name], parameter.detach())
     for name, parameter in trainierbare_parameter
@@ -271,6 +288,7 @@ if not all(head_danach.values()):
     raise RuntimeError(f"Nicht alle Headparameter wurden aktualisiert: {head_danach}")
 
 modell.eval()
+# Validierung, hier wird nichts gelernt
 validierungsverlust_summe = 0.0
 validierung_richtig = 0
 validierung_anzahl = 0
@@ -306,6 +324,7 @@ speicherordner.mkdir(parents=True, exist_ok=True)
 zeitpunkt = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
 speicherpfad = speicherordner / f"linear_probing_{zeitpunkt}.pt"
 
+# Stand speichern
 torch.save(
     {
         "head_state_dict": {
@@ -331,6 +350,7 @@ torch.save(
 
 print("Trainingsstand gespeichert:", speicherpfad)
 
+# Nochmal laden und prüfen, ob alles stimmt
 gespeichert = torch.load(
     speicherpfad,
     map_location="cpu",

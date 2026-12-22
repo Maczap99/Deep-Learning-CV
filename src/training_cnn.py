@@ -12,15 +12,21 @@ repo_ordner = Path(__file__).resolve().parent.parent
 
 CHECKPOINT_ID = "resnet18.tv_in1k"
 
+# Einstellungen für den Lauf
 SEED = 32427
 batchgroesse = 8
 
 EPOCHEN = 10
 LERNRATEN = (0.001,)
+
+# Dropout war nur ein Test, ohne lief es besser
 # CNN_DROPOUT = 0.05
+
+# Anzahl der Erwarteten Bilder
 ERWARTETE_TRAININGSBILDER = 35713
 ERWARTETE_VALIDIERUNGSBILDER = 6309
 
+# Feste Nummer pro Obstklasse
 KLASSEN_ZU_LABELS = {
     "Orange": 0,
     "Mandarine": 1,
@@ -33,6 +39,7 @@ KLASSEN_ZU_LABELS = {
 }
 
 
+# Lädt ein Bild erst, wenn es gebraucht wird
 class BildDataset(Dataset):
     def __init__(self, bildpfade, labels, vorverarbeitung):
         if len(bildpfade) != len(labels):
@@ -58,6 +65,7 @@ LABELS_ZU_KLASSEN = {
 }
 
 
+# Trainingsbilder aus der Liste holen und nach Klasse sortieren
 training_zeilen = (
     repo_ordner / "configs" / "training.txt"
 ).read_text(encoding="utf-8").splitlines()
@@ -79,6 +87,7 @@ if fehlende_klassen:
         f"Keine Trainingsbilder fuer folgende Klassen gefunden: {fehlende_klassen}"
     )
 
+# Klassen abwechselnd einreihen
 bildpfade = []
 labels = []
 for bild_index in range(max(map(len, bildpfade_pro_klasse.values()))):
@@ -93,6 +102,7 @@ if len(bildpfade) != ERWARTETE_TRAININGSBILDER:
         f"gefunden wurden {len(bildpfade)}."
     )
 
+# Das Gleiche für die Validierung
 validierung_zeilen = (
     repo_ordner / "configs" / "validierung.txt"
 ).read_text(encoding="utf-8").splitlines()
@@ -131,6 +141,7 @@ if len(validierung_bildpfade) != ERWARTETE_VALIDIERUNGSBILDER:
         f"gefunden wurden {len(validierung_bildpfade)}."
     )
 
+# Vortrainiertes ResNet-18 laden
 modell_fuer_vorverarbeitung = timm.create_model(
     CHECKPOINT_ID,
     pretrained=True,
@@ -164,6 +175,7 @@ validierungs_dataloader = DataLoader(
     shuffle=False,
 )
 
+# Passende Grafikkarte suchen
 if torch.cuda.is_available():
     geraete_index = next(
         (
@@ -187,10 +199,14 @@ if torch.cuda.is_available():
     torch.cuda.manual_seed_all(SEED)
 
 modell = modell_fuer_vorverarbeitung.to(geraet)
+
+# Neuer Kopf für unsere 8 Klassen
 modell.fc = torch.nn.Linear(
     modell.fc.in_features,
     len(KLASSEN_ZU_LABELS),
 ).to(geraet)
+
+# Alles einfrieren, nur der Kopf lernt
 for parameter in modell.parameters():
     parameter.requires_grad = False
 for parameter in modell.fc.parameters():
@@ -205,12 +221,15 @@ if trainierbare_parameter != 4104:
         f"Unerwartete Anzahl trainierbarer Parameter: {trainierbare_parameter}; "
         "erwartet werden 4104."
     )
+
+# Startzustand merken, damit jede Lernrate gleich anfängt
 modell_initialzustand = {
     name: parameter.detach().cpu().clone()
     for name, parameter in modell.state_dict().items()
 }
 print(f"Modellgerät: {geraetename}")
 
+# Kurzer Test mit einem Batch
 trainings_bilder, trainings_labels = next(iter(trainings_dataloader))
 erwartete_batchform = (batchgroesse, 3, 224, 224)
 if tuple(trainings_bilder.shape) != erwartete_batchform:
@@ -254,6 +273,8 @@ if __name__ == "__main__":
         lernrate: ausgabeordner / f"lernrate_{lernrate:g}"
         for lernrate in LERNRATEN
     }
+
+    # Abbrechen, wenn es schon Ergebnisse gibt
     vorhandene_laufordner = [
         laufordner
         for laufordner in laufordner_pro_lernrate.values()
@@ -273,6 +294,7 @@ if __name__ == "__main__":
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(SEED)
 
+        # Modell zurücksetzen
         modell.load_state_dict(modell_initialzustand)
         optimierer = torch.optim.AdamW(
             (modell.fc.weight, modell.fc.bias),
@@ -283,6 +305,7 @@ if __name__ == "__main__":
 
         for epoche in range(1, EPOCHEN + 1):
             epoche_start = time.perf_counter()
+            # Rest bleibt auf eval, sonst ändert sich BatchNorm
             modell.eval()
             modell.fc.train()
             trainingsverlust_summe = 0.0
@@ -294,6 +317,7 @@ if __name__ == "__main__":
                 trainings_labels = trainings_labels.to(geraet)
 
                 optimierer.zero_grad(set_to_none=True)
+                # Dropout-Test, jetzt aus
                 # merkmale = modell.forward_features(trainings_bilder)
                 # merkmale = modell.forward_head(merkmale, pre_logits=True)
                 # merkmale = torch.nn.functional.dropout(
@@ -311,12 +335,15 @@ if __name__ == "__main__":
                 optimierer.step()
 
                 anzahl = trainings_labels.size(0)
+                
+                # Mal Bildanzahl, weil der letzte Batch kleiner ist
                 trainingsverlust_summe += verlust.item() * anzahl
                 training_richtig += (
                     logits.argmax(dim=1) == trainings_labels
                 ).sum().item()
                 training_anzahl += anzahl
 
+            # Validierung, hier wird nichts gelernt
             modell.eval()
             validierungsverlust_summe = 0.0
             validierung_richtig = 0
@@ -347,6 +374,7 @@ if __name__ == "__main__":
                     ).sum().item()
                     validierung_anzahl += anzahl
 
+                    # Treffer pro Klasse zählen
                     for label, vorhersage in zip(
                         validierungs_labels.tolist(),
                         vorhergesagte_labels.tolist(),
@@ -373,6 +401,7 @@ if __name__ == "__main__":
                 for klasse in KLASSEN_ZU_LABELS
             }
 
+            # Jede Epoche einzeln speichern
             epoche_ausgabeordner = laufordner / f"epoche_{epoche}"
             epoche_ausgabeordner.mkdir(exist_ok=False)
             torch.save(
